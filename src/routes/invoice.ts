@@ -33,11 +33,11 @@ router.post('/complete', async (req, res) => {
   } catch (err: any) {
     // Errors that should return 400 (Bad Request)
     const validationErrors = [
-      'Product not found',
-      'Client not found',
-      'Identification type not found',
+      'Producto no encontrado',
+      'Cliente no encontrado',
+      'Identificacion tipo no encontrado',
       'Empresa emisora no encontrada',
-      'Invalid date format',
+      'Invalido formato fecha',
       'Datos de factura inválidos o incompletos',
     ];
 

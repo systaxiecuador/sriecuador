@@ -1,149 +1,97 @@
 import fs from 'fs';
 import path from 'path';
-import { IPDFStorageProvider, PDFStorageResponse } from '../../interfaces/pdf-storage.interface';
+import { IStorageProvider, StorageResponse, UploadOptions } from '../../interfaces/storage.interface';
 
 /**
- * Implementación de almacenamiento local de PDFs
+ * Implementación de almacenamiento en el sistema de archivos local.
  *
- * Esta implementación guarda los PDFs en el sistema de archivos local.
- * Es útil para desarrollo, pruebas o cuando no se desea usar un servicio externo.
+ * Esta implementación guarda archivos en el sistema de archivos local.
+ * Es ideal para desarrollo y pruebas.
  *
  * Configuración:
- * - PDF_STORAGE_PATH: Ruta donde se guardarán los PDFs (default: ./storage/pdfs)
- * - PDF_BASE_URL: URL base para acceder a los PDFs (default: http://localhost:3000/pdfs)
+ * - STORAGE_PATH: Ruta base donde se guardarán los archivos (ej: ./storage)
+ * - STORAGE_BASE_URL: URL base para acceder a los archivos (ej: http://localhost:3000/storage)
  */
-export class LocalPDFStorage implements IPDFStorageProvider {
-  private storagePath: string;
+export class LocalStorage implements IStorageProvider {
+  private basePath: string;
   private baseUrl: string;
 
   constructor() {
-    // Directorio donde se guardarán los PDFs
-    this.storagePath = process.env.PDF_STORAGE_PATH || path.join(process.cwd(), 'storage', 'pdfs');
-
-    // URL base para acceder a los PDFs
-    this.baseUrl = process.env.PDF_BASE_URL || 'http://localhost:3000/pdfs';
-
-    // Crear el directorio si no existe
-    this.ensureStorageDirectory();
+    // Se usan variables de entorno genéricas, con fallback a las antiguas para retrocompatibilidad.
+    this.basePath = process.env.STORAGE_PATH || process.env.PDF_STORAGE_PATH || './storage';
+    this.baseUrl = process.env.STORAGE_BASE_URL || process.env.PDF_BASE_URL || 'http://localhost:3000/storage';
   }
 
   /**
-   * Asegura que el directorio de almacenamiento existe
+   * Sube (guarda) un archivo en el sistema de archivos local, dentro de una subcarpeta específica.
    */
-  private ensureStorageDirectory(): void {
+  async upload(options: UploadOptions): Promise<StorageResponse> {
+    const { buffer, path: folder, filename } = options;
+
     try {
-      if (!fs.existsSync(this.storagePath)) {
-        fs.mkdirSync(this.storagePath, { recursive: true });
-        console.log(`✅ Directorio de almacenamiento creado: ${this.storagePath}`);
+      // 1. Construir la ruta del directorio destino (ej: ./storage/xmlsigned)
+      const targetDir = path.join(this.basePath, folder);
+
+      // 2. Asegurar que el directorio existe (lo crea si es necesario)
+      if (!fs.existsSync(targetDir)) {
+        await fs.promises.mkdir(targetDir, { recursive: true });
       }
-    } catch (error) {
-      console.error('❌ Error creando directorio de almacenamiento:', error);
-      throw new Error(`No se pudo crear el directorio de almacenamiento: ${(error as Error).message}`);
-    }
-  }
 
-  /**
-   * Sube (guarda) un PDF en el sistema de archivos local
-   */
-  async upload(pdfBuffer: Buffer, filename: string): Promise<PDFStorageResponse> {
-    try {
-      console.log(`💾 Guardando PDF localmente: ${filename}`);
+      // 3. Definir la ruta completa del archivo y guardarlo
+      const filePath = path.join(targetDir, filename);
+      await fs.promises.writeFile(filePath, buffer);
 
-      // Limpiar el filename para evitar problemas de seguridad
-      const sanitizedFilename = this.sanitizeFilename(filename);
-      const fullFilename = `${sanitizedFilename}.pdf`;
-      const filePath = path.join(this.storagePath, fullFilename);
+      // 4. El ID público ahora incluye la carpeta para que 'delete' pueda encontrarlo.
+      const publicId = `${folder}/${filename}`;
 
-      // Guardar el archivo
-      fs.writeFileSync(filePath, pdfBuffer);
-
-      console.log(`✅ PDF guardado exitosamente en: ${filePath}`);
+      console.log(`✅ Archivo guardado exitosamente en: ${filePath}`);
 
       return {
-        url: `${this.baseUrl}/${fullFilename}`,
-        publicId: sanitizedFilename,
-        size: pdfBuffer.length,
-        provider: 'local',
+        url: `${this.baseUrl}/${publicId}`,
+        publicId: publicId,
+        size: buffer.length,
+        provider: this.getProviderName(),
       };
     } catch (error) {
-      console.error('❌ Error en LocalPDFStorage.upload:', error);
-      throw new Error(`Error guardando PDF localmente: ${(error as Error).message}`);
+      console.error('❌ Error en LocalStorage.upload:', error);
+      throw new Error(`Error guardando archivo localmente: ${(error as Error).message}`);
     }
   }
 
   /**
-   * Elimina un PDF del sistema de archivos local
+   * Elimina un archivo del sistema de archivos local.
    */
   async delete(publicId: string): Promise<boolean> {
     try {
-      console.log(`🗑️  Eliminando PDF local: ${publicId}`);
-
-      const sanitizedId = this.sanitizeFilename(publicId);
-      const filePath = path.join(this.storagePath, `${sanitizedId}.pdf`);
+      // El publicId ya contiene la ruta relativa (ej: 'xmlsigned/archivo.xml')
+      const filePath = path.join(this.basePath, publicId);
 
       if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-        console.log('✅ PDF eliminado exitosamente');
+        await fs.promises.unlink(filePath);
+        console.log(`✅ Archivo eliminado exitosamente: ${filePath}`);
         return true;
       } else {
-        console.log('⚠️  El archivo no existe:', filePath);
+        console.warn(`⚠️  Se intentó eliminar un archivo que no existe: ${filePath}`);
         return false;
       }
     } catch (error) {
-      console.error('❌ Error eliminando PDF local:', error);
+      console.error(`❌ Error eliminando archivo local (${publicId}):`, error);
       return false;
     }
   }
 
   /**
-   * Obtiene la URL pública de un PDF
+   * Obtiene la URL pública de un archivo.
    */
   getPublicUrl(publicId: string): string {
-    const sanitizedId = this.sanitizeFilename(publicId);
-    return `${this.baseUrl}/${sanitizedId}.pdf`;
+    // La URL se construye directamente con el publicId.
+    return `${this.baseUrl}/${publicId}`;
   }
 
   /**
-   * Retorna el nombre del proveedor
+   * Retorna el nombre del proveedor.
    */
   getProviderName(): string {
     return 'local';
-  }
-
-  /**
-   * Sanitiza el nombre de archivo para evitar problemas de seguridad
-   */
-  private sanitizeFilename(filename: string): string {
-    // Remover extensión .pdf si existe
-    let sanitized = filename.replace(/\.pdf$/i, '');
-
-    // Remover caracteres peligrosos
-    sanitized = sanitized.replace(/[^a-zA-Z0-9_\-]/g, '_');
-
-    return sanitized;
-  }
-
-  /**
-   * Obtiene información del archivo almacenado
-   */
-  getFileInfo(publicId: string): { exists: boolean; size?: number; path?: string } {
-    try {
-      const sanitizedId = this.sanitizeFilename(publicId);
-      const filePath = path.join(this.storagePath, `${sanitizedId}.pdf`);
-
-      if (fs.existsSync(filePath)) {
-        const stats = fs.statSync(filePath);
-        return {
-          exists: true,
-          size: stats.size,
-          path: filePath,
-        };
-      }
-
-      return { exists: false };
-    } catch (error) {
-      console.error('Error obteniendo información del archivo:', error);
-      return { exists: false };
-    }
   }
 }

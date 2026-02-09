@@ -1,10 +1,10 @@
 import { CreateInvoiceDTO, InvoiceRequest, ProductDetail, AccessKeyDTO } from '../interfaces/invoice.interface';
 import { convertirFecha, generarClaveAcceso } from '../utils/invoice.utils';
 import { generarXMLFactura } from '../utils/xml.utils';
-import { firmarXML } from '../utils/firma.utils';
-import { enviarComprobanteSRI, RespuestaSRI } from '../utils/sri.utils';
+import { firmarXML, validarXMLFirmado } from '../utils/firma.utils';
+import { enviarComprobanteSRI, autorizarComprobanteSRI, RespuestaSRI, AutorizaSRI } from '../utils/sri.utils';
 import { generateInvoicePDF } from '../utils/pdf.utils';
-import { PDFStorageFactory } from './storage';
+import { StorageFactory } from './storage';
 import Invoice from '../models/Invoice';
 import InvoiceDetail from '../models/InvoiceDetail';
 import InvoicePDF from '../models/InvoicePDF';
@@ -12,6 +12,7 @@ import IdentificationType, { IIdentificationType } from '../models/Identificatio
 import IssuingCompany, { IIssuingCompany } from '../models/IssuingCompany';
 import Client, { IClient } from '../models/Client';
 import Product, { IProduct } from '../models/Product';
+import IvaRate from '../models/IvaRate';
 import fs from 'fs';
 import { decrypt } from '../utils/encryption.utils';
 import path from 'path';
@@ -30,7 +31,16 @@ export class InvoiceService {
    * Valida que los datos básicos de una factura estén presentes
    */
   static validarDatosFactura(invoiceData: InvoiceRequest): boolean {
-    return !!(invoiceData.infoTributaria && invoiceData.infoFactura && invoiceData.detalles);
+    if (!invoiceData) return false;
+
+    const { infoTributaria, infoFactura, detalles } = invoiceData;
+
+    if (!infoTributaria || !infoFactura || !detalles) {
+      console.error('Missing required invoice sections:', { infoTributaria, infoFactura, detalles });
+      return false;
+    }
+
+    return true;
   }
 
   /**
@@ -161,7 +171,7 @@ export class InvoiceService {
       const codigo = det.detalle?.codigoPrincipal;
       const producto = await this.buscarProduct(codigo);
       if (!producto) {
-        throw new Error(`Product not found: ${codigo}`);
+        throw new Error(`Producto no encontrado: ${codigo}`);
       }
       productos.push(producto);
     }
@@ -223,8 +233,9 @@ export class InvoiceService {
     }
 
     const tipoIdent = await this.buscarTipoIdentificacion(datosFactura.infoFactura.tipoIdentificacionComprador);
+
     if (!tipoIdent) {
-      throw new Error('Identification type not found');
+      throw new Error('Identificacion tipo no encontrado');
     }
 
     const empresa = await this.buscarIssuingCompany(datosFactura.infoTributaria.ruc);
@@ -234,17 +245,38 @@ export class InvoiceService {
 
     const cliente = await this.buscarClient(datosFactura.infoFactura.identificacionComprador);
     if (!cliente) {
-      throw new Error('Client not found');
+      throw new Error('Cliente no encontrado');
     }
 
     const productos = await this.buscarProducts(datosFactura.detalles);
     const secuencial = await this.generarSecuencial(empresa.ruc);
-    const fechaEmision = convertirFecha(datosFactura.infoFactura.fechaEmision);
+    let fechaEmision = convertirFecha(datosFactura.infoFactura.fechaEmision);
 
     if (isNaN(fechaEmision.getTime())) {
-      throw new Error('Invalid date format');
+      throw new Error('Invalido formato fecha');
     }
 
+    // Si la fecha de emisión es hoy, usamos la hora actual para que la BD tenga el timestamp completo.
+    // Nota: Para el XML del SRI (infoFactura.fechaEmision) se DEBE mantener solo la fecha (DD/MM/YYYY).
+    // La fecha de emision debe ser igual a la fecha actual para que el SRI la acepte, pero en la base de datos queremos guardar el timestamp completo para futuras referencias.
+    
+    const now = new Date();
+    const formatter = new Intl.DateTimeFormat('es-EC', {
+      timeZone: 'America/Guayaquil',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    const parts = formatter.formatToParts(now);
+    const day = parts.find((p) => p.type === 'day')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const year = parts.find((p) => p.type === 'year')?.value;
+       
+    if (datosFactura.infoFactura.fechaEmision === `${day}/${month}/${year}`) {
+      fechaEmision = now;
+      console.log('Fecha actual para comparación:' + now);
+    }
+    
     return {
       empresa,
       cliente,
@@ -255,11 +287,95 @@ export class InvoiceService {
   }
 
   /**
+   * Construye el objeto InvoiceRequest completo a partir de un DTO simplificado
+   */
+  static async construirFacturaDesdeDTO(dto: any): Promise<InvoiceRequest> {
+    const empresa = await IssuingCompany.findById(dto.empresa_emisora_id);
+    if (!empresa) throw new Error('Empresa emisora no encontrada');
+
+    const cliente = await Client.findById(dto.cliente_id).populate('tipo_identificacion_id');
+    if (!cliente) throw new Error('Cliente no encontrado');
+
+    const detalles = [];
+    let totalSinImpuestos = 0;
+    let totalIva = 0;
+
+    for (const item of dto.items) {
+      const producto = await Product.findById(item.producto_id).populate('tarifa_iva_id');
+      if (!producto) throw new Error(`Producto no encontrado: ${item.producto_id}`);
+
+      const cantidad = parseFloat(item.cantidad);
+      const precioUnitario = producto.precio_unitario;
+      const subtotal = cantidad * precioUnitario;
+
+      // Calcular IVA
+      const tarifaIva: any = producto.tarifa_iva_id;
+      const porcentaje = tarifaIva ? tarifaIva.porcentaje : 0;
+      const codigoPorcentaje = tarifaIva ? tarifaIva.codigo : '0';
+      
+      const valorIva = subtotal * (porcentaje / 100);
+
+      totalSinImpuestos += subtotal;
+      totalIva += valorIva;
+
+      detalles.push({
+        detalle: {
+          codigoPrincipal: producto.codigo,
+          descripcion: producto.descripcion,
+          cantidad: cantidad.toFixed(2),
+          precioUnitario: precioUnitario.toFixed(2),
+          precioTotalSinImpuesto: subtotal.toFixed(2),
+          impuestos: [{
+            impuesto: {
+              codigo: '2', // IVA
+              codigoPorcentaje: codigoPorcentaje,
+              tarifa: porcentaje.toFixed(2),
+              baseImponible: subtotal.toFixed(2),
+              valor: valorIva.toFixed(2)
+            }
+          }]
+        }
+      });
+    }
+
+    const importeTotal = totalSinImpuestos + totalIva;
+    
+    let tipoIdentificacion = '07'; // Consumidor final
+    if (cliente.tipo_identificacion_id && (cliente.tipo_identificacion_id as any).codigo) {
+        tipoIdentificacion = (cliente.tipo_identificacion_id as any).codigo;
+    }
+
+    // Usar Intl para obtener la fecha en Ecuador independientemente de la zona horaria del servidor
+    const formatter = new Intl.DateTimeFormat('es-EC', {
+      timeZone: 'America/Guayaquil',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    const parts = formatter.formatToParts(new Date());
+    const day = parts.find((p) => p.type === 'day')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const year = parts.find((p) => p.type === 'year')?.value;
+    
+    const fechaEmision = `${day}/${month}/${year}`;
+
+    return {
+      infoTributaria: { ruc: empresa.ruc, razonSocial: empresa.razon_social, dirMatriz: empresa.direccion || '', nombreComercial: empresa.nombre_comercial || '', ambiente: empresa.tipo_ambiente, tipoEmision: empresa.tipo_emision, codDoc: '01', estab: empresa.codigo_establecimiento, ptoEmi: empresa.punto_emision, secuencial: '000000000' },
+      infoFactura: { fechaEmision, dirEstablecimiento: empresa.direccion || '', obligadoContabilidad: 'NO', tipoIdentificacionComprador: tipoIdentificacion, razonSocialComprador: cliente.razon_social, identificacionComprador: cliente.identificacion, totalSinImpuestos: totalSinImpuestos.toFixed(2), totalDescuento: '0.00', totalConImpuestos: { totalImpuesto: [] }, importeTotal: importeTotal.toFixed(2), moneda: 'DOLAR', propina: '0.00' },
+      detalles
+    } as any;
+  }
+
+  /**
    * Procesa y guarda una factura completa con todos sus detalles
    * @param datosFactura Los datos de la factura recibidos del cliente
    * @returns La factura creada y sus detalles
    */
-  static async crearFacturaCompleta(datosFactura: InvoiceRequest) {
+  static async crearFacturaCompleta(datosFactura: InvoiceRequest | any) {
+    if (datosFactura.empresa_emisora_id && datosFactura.cliente_id && datosFactura.items) {
+      datosFactura = await this.construirFacturaDesdeDTO(datosFactura);
+    }
+
     const { empresa, cliente, productos, secuencial, fechaEmision } = await this.procesarFacturaCompleta(datosFactura);
 
     const serie = `${empresa.codigo_establecimiento}${empresa.punto_emision}`;
@@ -281,7 +397,8 @@ export class InvoiceService {
     );
     const totalConImpuestos = parseFloat(datosFactura.infoFactura.importeTotal);
 
-    const xml = generarXMLFactura(datosFactura, empresa, cliente, productos, claveAcceso, secuencial);
+    const ivaRates = await IvaRate.find({});
+    const xml = generarXMLFactura(datosFactura, empresa, cliente, productos, ivaRates, claveAcceso, secuencial);
 
     const facturaCreada = await this.crearFactura({
       empresaId: empresa._id,
@@ -367,11 +484,41 @@ export class InvoiceService {
             }
           }
 
-          const pemPath = await InvoiceService.convertP12ToPem(p12Path, workingPassword);
-          const xmlFirmado = await firmarXML(factura.xml, pemPath, workingPassword);
+          // Usamos el P12 directamente, evitando conversiones intermedias a PEM que pueden corromper la data
+          const xmlFirmado = await firmarXML(factura.xml, p12Path, workingPassword);
 
+          // Validación previa al envío
+          const validacion = await validarXMLFirmado(xmlFirmado);
+          if (!validacion.valido) {
+            throw new Error(`Error de validación de firma: ${validacion.mensaje}`);
+          }
+          console.log(`✅ XML Paso la verificación de la firma.`);
+          
+          const claveAcceso = factura.clave_acceso; // O ya la tienes de antes
           factura.xml_firmado = xmlFirmado;
           await factura.save();
+          // --- INICIO: Guardar el XML firmado ---
+          try {
+            const storage = StorageFactory.create();
+            const xmlBuffer = Buffer.from(xmlFirmado, 'utf-8');
+            const filename = `${claveAcceso}.xml`;
+
+            console.log(`Intentando guardar XML en: xmlsigned/${filename}`);
+
+            await storage.upload({
+              buffer: xmlBuffer,
+              path: 'xmlsigned', // La carpeta que solicitaste
+              filename: filename,
+              contentType: 'application/xml'
+            });
+
+            console.log(`✅ XML firmado guardado exitosamente en el storage.`);
+          } catch (storageError) {
+            // Es importante registrar el error, pero no detener el flujo de facturación.
+            console.error(`⚠️ Error al guardar el XML firmado en el storage:`, storageError);
+          }
+
+
 
           if (factura.xml_firmado) {
             factura.sri_fecha_envio = new Date();
@@ -391,6 +538,20 @@ export class InvoiceService {
                 `✅ FACTURA RECIBIDA POR SRI - ID: ${factura._id}, Clave: ${factura.clave_acceso}, Secuencial: ${factura.secuencial}`,
               );
               await this.generarPDFFactura(factura, empresa, cliente, productos, datosFactura);
+
+              // Iniciar consulta de autorización automática después de 3 segundos
+              console.log(`⏳ Esperando 3 segundos para consultar autorización...`);
+               
+              await new Promise((resolve) => setTimeout(resolve, 3000));
+
+              try {
+                console.log(`🔄 Iniciando consulta de autorización automática para: ${factura.clave_acceso}`);
+                await InvoiceService.consultarFacturaSRI(factura.clave_acceso);
+                console.log(`✅ Consulta automática de autorización completada para: ${factura.clave_acceso}`);
+              } catch (error) {
+                console.error(`❌ Error en consulta automática de autorización:`, error);
+              }
+              
             } else {
               console.log(`⚠️ SRI Estado: ${respuestaSRI.estado} - Factura ID: ${factura._id}`);
             }
@@ -541,6 +702,54 @@ export class InvoiceService {
   }
 
   /**
+   * Consulta el estado de autorización de una factura en el SRI
+   * @param claveAcceso Clave de acceso de la factura
+   */
+  static async consultarFacturaSRI(claveAcceso: string) {
+    const factura = await Invoice.findOne({ clave_acceso: claveAcceso });
+    if (!factura) {
+      throw new Error('Factura no encontrada');
+    }
+
+    // Consultar al SRI
+    // Nota: Asegúrate de que autorizarComprobanteSRI esté exportado en sri.utils.ts
+    const respuesta = await autorizarComprobanteSRI(claveAcceso);
+
+    // Actualizar estado en base de datos
+    factura.sri_estado = respuesta.estado;
+    factura.sri_fecha_respuesta = new Date();
+    
+    if (respuesta.mensajes) {
+      factura.sri_mensajes = respuesta.mensajes;
+    }
+
+    await factura.save();
+
+    // Si está autorizada, asegurar que exista el PDF actualizado con la fecha de autorización
+    if (respuesta.estado === 'AUTORIZADO' && factura.datos_originales) {
+      try {
+        const datosFactura = JSON.parse(factura.datos_originales);
+        const empresa = await IssuingCompany.findById(factura.empresa_emisora_id);
+        const cliente = await Client.findById(factura.cliente_id);
+        
+        if (empresa && cliente) {
+          const productos = await this.buscarProducts(datosFactura.detalles);
+          await this.generarPDFFactura(factura, empresa, cliente, productos, datosFactura);
+        }
+      } catch (error) {
+        console.error('Error regenerando PDF tras autorización:', error);
+      }
+    }
+
+    return {
+      estado: respuesta.estado,
+      fechaAutorizacion: respuesta.fechaAutorizacion,
+      mensajes: respuesta.mensajes,
+      numeroAutorizacion: respuesta.numeroAutorizacion
+    };
+  }
+
+  /**
    * Generates and saves PDF when invoice is approved by SRI
    * Uses the configured storage provider (Cloudinary, Local, etc.)
    * @param factura The approved invoice
@@ -578,28 +787,45 @@ export class InvoiceService {
       const pdfBuffer = await generateInvoicePDF(pdfData);
 
       // Obtener el proveedor de almacenamiento configurado
-      const storage = PDFStorageFactory.create();
-      const filename = `factura_${factura.secuencial}_${factura.clave_acceso}`;
+      const storage = StorageFactory.create();
+      const filename = `factura_${factura.secuencial}_${factura.clave_acceso}.pdf`;
 
       // Subir el PDF al proveedor de almacenamiento
       console.log(`⬆️  Subiendo PDF usando proveedor: ${storage.getProviderName()}`);
-      const uploadResult = await storage.upload(pdfBuffer, filename);
+      const uploadResult = await storage.upload({
+        buffer: pdfBuffer,
+        path: 'pdfs', // Carpeta específica para PDFs
+        filename: filename,
+        contentType: 'application/pdf'
+      });
 
       // Guardar la información del PDF en la base de datos
       // IMPORTANTE: Ya NO guardamos el pdf_buffer para ahorrar espacio
-      const invoicePDF = new InvoicePDF({
-        factura_id: factura._id,
-        claveAcceso: factura.clave_acceso,
-        pdf_url: uploadResult.url, // URL pública del PDF
-        pdf_public_id: uploadResult.publicId, // ID para eliminar/gestionar el archivo
-        pdf_provider: uploadResult.provider, // Proveedor usado (cloudinary, local, etc.)
-        tamano_archivo: uploadResult.size,
-        numero_autorizacion: numeroAutorizacion,
-        fecha_autorizacion: fechaAutorizacion,
-        estado: 'GENERADO',
-      });
+      let invoicePDF = await InvoicePDF.findOne({ claveAcceso: factura.clave_acceso });
 
-      await invoicePDF.save();
+      if (invoicePDF) {
+        invoicePDF.pdf_url = uploadResult.url;
+        invoicePDF.pdf_public_id = uploadResult.publicId;
+        invoicePDF.pdf_provider = uploadResult.provider;
+        invoicePDF.tamano_archivo = uploadResult.size;
+        invoicePDF.fecha_generacion = new Date();
+        invoicePDF.estado = 'GENERADO';
+        await invoicePDF.save();
+      } else {
+        invoicePDF = new InvoicePDF({
+          factura_id: factura._id,
+          claveAcceso: factura.clave_acceso,
+          pdf_url: uploadResult.url,
+          pdf_public_id: uploadResult.publicId,
+          pdf_provider: uploadResult.provider,
+          tamano_archivo: uploadResult.size,
+          numero_autorizacion: numeroAutorizacion,
+          fecha_autorizacion: fechaAutorizacion,
+          estado: 'GENERADO',
+        });
+        await invoicePDF.save();
+      }
+
       console.log(`✅ PDF guardado exitosamente: ${uploadResult.url}`);
     } catch (error) {
       console.error('❌ Error generating PDF:', error);

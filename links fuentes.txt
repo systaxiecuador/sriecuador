@@ -1,0 +1,4 @@
+backend de facturacion
+https://github.com/XaviMontero/f-sri
+libreria para firma xml
+https://github.com/bryancalisto/ec-sri-invoice-signer

@@ -1,0 +1,31 @@
+services:
+  app:
+    container_name: f-sri-app
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      - TZ=America/Guayaquil
+      # Sobrescribimos la URI para conectar con el servicio 'mongo' de abajo
+      - MONGO_URI=mongodb://mongo:27017/f-sri
+      - PORT=3000
+    env_file:
+      - .env
+    depends_on:
+      - mongo
+    volumes:
+      # Persistencia para PDFs si usas almacenamiento local
+      - ./storage:/app/storage
+    restart: always
+
+  mongo:
+    container_name: f-sri-mongo
+    image: mongo:6.0
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    restart: always
+
+volumes:
+  mongo-data:

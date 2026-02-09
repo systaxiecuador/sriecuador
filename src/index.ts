@@ -1,3 +1,4 @@
+import path from 'path';
 import express from 'express';
 import mongoose from 'mongoose';
 import dotenv from 'dotenv';
@@ -15,6 +16,9 @@ import invoiceDetailRoutes from './routes/invoiceDetail';
 import invoicePDFRoutes from './routes/invoicePDF';
 import verifyToken from './middleware/verifyToken';
 import corsErrorHandler from './middleware/corsErrorHandler';
+import ivaRateRouter from './routes/ivaRate';
+//import { authMiddleware } from './middleware/auth.middleware';
+import { authMiddleware } from './middleware/auth.middleware';
 
 dotenv.config();
 
@@ -48,6 +52,8 @@ app.use(express.json());
 // Rutas públicas (sin autenticación)
 app.use(authRoutes);
 app.use(corsTestRoutes);
+//Ruta para consultas de pdfs de facturas sin autenticación
+app.use('/api/v1/invoice-pdf', invoicePDFRoutes);
 
 const swaggerHtml = `<!DOCTYPE html>
 <html>
@@ -85,6 +91,12 @@ app.get('/health', (_req, res) => {
   });
 });
 
+// Servir archivos estáticos de la carpeta 'storage' de forma protegida
+// Mapear la ruta /pdfs a la carpeta física storage/pdfs
+app.use('/pdfs', authMiddleware, express.static(path.join(__dirname, '../storage/pdfs')));
+
+//app.use('/storage', authMiddleware, express.static(path.join(__dirname, '../storage')));
+
 // Authentication middleware for protected routes
 app.use(verifyToken);
 app.use('/api/v1/identification-type', identificationTypeRoutes);
@@ -93,7 +105,16 @@ app.use('/api/v1/client', clientRoutes);
 app.use('/api/v1/product', productRoutes);
 app.use('/api/v1/invoice', invoiceRoutes);
 app.use('/api/v1/invoice-detail', invoiceDetailRoutes);
-app.use('/api/v1/invoice-pdf', invoicePDFRoutes);
+//app.use('/api/v1/invoice-pdf', invoicePDFRoutes);
+app.use('/api/v1/iva-rate', ivaRateRouter);
+
+// 1. Servir archivos estáticos de React (carpeta 'public' creada en el Dockerfile)
+app.use(express.static(path.join(__dirname, '../public')));
+
+// 2. Manejar cualquier otra ruta devolviendo el index.html de React (SPA)
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/index.html'));
+});
 
 // Error handling middleware (debe ir al final)
 app.use(corsErrorHandler);
@@ -108,13 +129,15 @@ app.use((err: Error, req: express.Request, res: express.Response, next: express.
 });
 
 const PORT = process.env.PORT || 3000;
+const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/f-sri';
 
 mongoose
-  .connect(process.env.MONGO_URI || '')
+  .connect(MONGO_URI)
   .then(() => {
     app.listen(PORT, () => {
       console.log(`🚀 Server running on port ${PORT}`);
       console.log(`🌐 Environment: ${process.env.NODE_ENV || 'development'}`);
+      console.log(`💾 MongoDB Connected`);
       console.log(`📄 API Docs: http://localhost:${PORT}/docs`);
     });
   })

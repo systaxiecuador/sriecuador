@@ -7,3 +7,4 @@ coverage/
 .vscode/settings.json
 .nyc_output/
 storage/
+*.p12

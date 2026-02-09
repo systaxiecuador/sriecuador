@@ -166,7 +166,7 @@ DISABLE_REGISTRATION=true
 
 Una vez ejecutando el servidor, accede a:
 
-- **Swagger UI**: `http://localhost:3000/api-docs`
+- **Swagger UI**: `http://localhost:3000/docs`
 - **API JSON**: `http://localhost:3000/api-docs.json`
 
 ### Endpoints Principales

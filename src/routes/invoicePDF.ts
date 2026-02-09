@@ -1,5 +1,10 @@
 import { Router } from 'express';
 import InvoicePDF from '../models/InvoicePDF';
+import Invoice from '../models/Invoice';
+import axios from 'axios';
+import { InvoiceService } from '../services/invoice.service';
+import path from 'path';
+import fs from 'fs';
 
 const router = Router();
 
@@ -16,7 +21,7 @@ router.get('/', async (_req, res) => {
 // Get PDF by invoice ID
 router.get('/invoice/:facturaId', async (req, res) => {
   try {
-    const doc = await InvoicePDF.findOne({ factura_id: req.params.facturaId });
+    const doc = await InvoicePDF.findOne({ factura_id: req.params.facturaId }).populate('factura_id');
     if (!doc) return res.status(404).json({ message: 'PDF not found' });
     res.json(doc);
   } catch (err) {
@@ -36,19 +41,62 @@ router.get('/access-key/:claveAcceso', async (req, res) => {
 });
 
 // Download PDF file
-// Redirige a la URL pública del PDF (Cloudinary, local storage, etc.)
-router.get('/download/:claveAcceso', async (req, res) => {
+router.get('/download/:filename', async (req, res) => {
   try {
-    const doc = await InvoicePDF.findOne({ claveAcceso: req.params.claveAcceso });
-    if (!doc) return res.status(404).json({ message: 'PDF not found' });
-
-    if (doc.pdf_url) {
-      // Redirigir a la URL pública del PDF
-      res.redirect(doc.pdf_url);
-    } else {
-      res.status(404).json({ message: 'PDF URL not available' });
+    const doc = await InvoicePDF.findOne({ pdf_url: { $regex: req.params.filename, $options: 'i' } });
+    if (!doc || !doc.pdf_url) {
+      return res.status(404).json({ message: 'PDF no encontrado o URL no disponible' });
     }
-  } catch (err) {
+
+    // Estrategia 1: Acceso directo al sistema de archivos (Solo para almacenamiento local)
+    // Esto es más rápido y robusto que hacer una petición HTTP interna
+    if (doc.pdf_provider === 'local' || doc.pdf_url.startsWith('/')) {
+      const filename = path.basename(doc.pdf_url);
+      // Asumimos la estructura estándar: root/storage/pdfs/
+      const localPath = path.join(process.cwd(), 'storage', 'pdfs', filename);
+      
+      if (fs.existsSync(localPath)) {
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${req.params.filename}"`);
+        return res.sendFile(localPath);
+      }
+    }
+
+    // Estrategia 2: Streaming vía HTTP (Para Cloudinary o fallback local)
+    let urlToFetch = doc.pdf_url;
+
+    // Si es una ruta relativa (local), construimos la URL completa y pasamos el token
+    if (urlToFetch.startsWith('/')) {
+      const port = process.env.PORT || 3000;
+      urlToFetch = `http://127.0.0.1:${port}${urlToFetch}`;
+
+      // Extraer token para pasarlo a la petición interna
+      let token = '';
+      if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+        token = req.headers.authorization.split(' ')[1];
+      } else if (req.query.token) {
+        token = req.query.token as string;
+      }
+
+      if (token) {
+        const separator = urlToFetch.includes('?') ? '&' : '?';
+        urlToFetch = `${urlToFetch}${separator}token=${token}`;
+      }
+    }
+
+    // Hacemos streaming del archivo desde su URL de almacenamiento
+    const response = await axios({
+      method: 'GET',
+      url: urlToFetch,
+      responseType: 'stream',
+    });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${req.params.filename}"`);
+
+    (response.data as any).pipe(res);
+  } catch (err: any) {
+    console.error('Download error:', err.message);
     res.status(500).json({ message: 'Server error' });
   }
 });
@@ -56,11 +104,43 @@ router.get('/download/:claveAcceso', async (req, res) => {
 // Regenerate PDF for a specific invoice
 router.post('/regenerate/:facturaId', async (req, res) => {
   try {
-    // This would trigger PDF regeneration
-    // For now, just return a message
-    res.json({ message: 'PDF regeneration requested', facturaId: req.params.facturaId });
-  } catch (err) {
-    res.status(500).json({ message: 'Server error' });
+    const factura = await Invoice.findById(req.params.facturaId);
+    if (!factura) {
+      return res.status(404).json({ message: 'Factura no encontrada' });
+    }
+
+    if (!factura.datos_originales) {
+      return res.status(400).json({ message: 'La factura no tiene datos originales para regenerar el PDF' });
+    }
+
+    const datosFactura = JSON.parse(factura.datos_originales);
+
+    // Recuperar entidades relacionadas
+    const empresa = await InvoiceService.buscarIssuingCompany(datosFactura.infoTributaria.ruc);
+    if (!empresa) {
+      return res.status(404).json({ message: 'Empresa emisora no encontrada' });
+    }
+
+    const cliente = await InvoiceService.buscarClient(datosFactura.infoFactura.identificacionComprador);
+    if (!cliente) {
+      return res.status(404).json({ message: 'Cliente no encontrado' });
+    }
+
+    const productos = await InvoiceService.buscarProducts(datosFactura.detalles);
+
+    // Regenerar PDF
+    await InvoiceService.generarPDFFactura(factura, empresa, cliente, productos, datosFactura);
+
+    // Obtener el documento actualizado
+    const pdfDoc = await InvoicePDF.findOne({ factura_id: factura._id });
+
+    res.json({
+      message: 'PDF regenerado exitosamente',
+      data: pdfDoc,
+    });
+  } catch (err: any) {
+    console.error('Error regenerating PDF:', err);
+    res.status(500).json({ message: 'Server error: ' + err.message });
   }
 });
 

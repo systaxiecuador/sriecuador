@@ -2,6 +2,7 @@ import { create } from 'xmlbuilder2';
 import { IIssuingCompany } from '../models/IssuingCompany';
 import { IClient } from '../models/Client';
 import { IProduct } from '../models/Product';
+import { IIvaRate } from '../models/IvaRate';
 import { InvoiceRequest } from '../interfaces/invoice.interface';
 
 /**
@@ -10,6 +11,7 @@ import { InvoiceRequest } from '../interfaces/invoice.interface';
  * @param empresa Empresa emisora
  * @param cliente Cliente
  * @param productos Lista de productos
+ * @param ivaRates Lista de tarifas de IVA
  * @param claveAcceso Clave de acceso generada
  * @param secuencial Número secuencial de la factura
  * @returns XML de la factura como string
@@ -19,6 +21,7 @@ export function generarXMLFactura(
   empresa: IIssuingCompany,
   cliente: IClient,
   productos: IProduct[],
+  ivaRates: IIvaRate[],
   claveAcceso: string,
   secuencial: string,
 ): string {
@@ -93,13 +96,13 @@ export function generarXMLFactura(
     .txt('2')
     .up()
     .ele('codigoPorcentaje')
-    .txt('2')
+    .txt('4')
     .up()
     .ele('baseImponible')
     .txt(factura.infoFactura.totalSinImpuestos)
     .up()
     .ele('valor')
-    .txt(productos.reduce((acc, p) => (p.tiene_iva ? acc + 0.12 * p.precio_unitario : acc), 0).toFixed(2))
+    .txt(factura.detalles.reduce((acc, item) => acc + parseFloat(item.detalle.impuestos[0].impuesto.valor), 0).toFixed(2))
     .up()
     .up()
     .up()
@@ -114,10 +117,14 @@ export function generarXMLFactura(
     .up()
     .up()
     .ele('detalles');
-
   // Add product details
-  for (const item of factura.detalles) {
+  for (let i = 0; i < factura.detalles.length; i++) {
+    const item = factura.detalles[i];
     const d = item.detalle;
+    const producto = productos[i];    
+    const tarifaIva = ivaRates.find(rate => rate.codigo.toString() === producto.tarifa_iva_id.toString());
+    const codigoPorcentaje = tarifaIva ? tarifaIva.codigo : '4'; // Default a 15% (código 4) si no se encuentra
+    const tarifa = tarifaIva ? tarifaIva.porcentaje.toFixed(2) : '15.00';
     doc
       .ele('detalle')
       .ele('codigoPrincipal')
@@ -144,10 +151,10 @@ export function generarXMLFactura(
       .txt('2')
       .up()
       .ele('codigoPorcentaje')
-      .txt('2')
+      .txt(codigoPorcentaje)
       .up()
       .ele('tarifa')
-      .txt('12.00')
+      .txt(tarifa)
       .up()
       .ele('baseImponible')
       .txt(d.precioTotalSinImpuesto)

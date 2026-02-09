@@ -1,0 +1,12 @@
+f-sri
+comando levantar proyecto:
+# docker-compose up --build
+# cd client
+# npm run dev
+Generar token en postman en la url: http://localhost:3000/auth
+enviando los datos:
+{
+    "email": "admin@admin.com",
+    "password": "password123"
+  }
+copiar el token en el archivo .env de la carpeta client
