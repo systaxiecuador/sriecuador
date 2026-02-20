@@ -131,7 +131,7 @@ export function generarXMLFactura(
       .txt(d.codigoPrincipal)
       .up()
       .ele('descripcion')
-      .txt(d.descripcion)
+      .txt(d.descripcion || 'NO TIENE DESCRIPCION')
       .up()
       .ele('cantidad')
       .txt(d.cantidad)
